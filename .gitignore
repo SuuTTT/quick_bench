@@ -62,7 +62,8 @@ ENV/
 !last_run.log
 *.txt
 !context.md
-# Keep the report directory but ignore the files inside
+# Keep the report directory but ignore the files inside by default
+# Run 'git add -f report/filename' to track specific results for GitHub
 report/*
 !report/.gitkeep
 
