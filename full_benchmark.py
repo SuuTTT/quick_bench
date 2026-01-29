@@ -1,10 +1,56 @@
 import time
 import torch
 import numpy as np
+import os
+import threading
+import psutil
+import datetime
+import subprocess
+import sys
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_util import make_vec_env
-import os
+
+class SystemMonitor(threading.Thread):
+    def __init__(self, log_file, main_pid, interval=0.5):
+        super().__init__()
+        self.log_file = log_file
+        self.main_pid = main_pid
+        self.interval = interval
+        self.stopped = threading.Event()
+
+    def run(self):
+        proc = psutil.Process(self.main_pid)
+        with open(self.log_file, "w") as f:
+            f.write("timestamp,pid,cpu_usage_pct,mem_used_gb,gpu_usage_pct,gpu_mem_used_mb\n")
+            # Initialize cpu_percent
+            psutil.cpu_percent(interval=None)
+            while not self.stopped.is_set():
+                try:
+                    cpu = psutil.cpu_percent(interval=None)
+                    mem = psutil.virtual_memory().used / (1024**3)
+                    
+                    gpu_usage = "0"
+                    gpu_mem = "0"
+                    try:
+                        gpu_out = subprocess.check_output(
+                            "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits", 
+                            shell=True
+                        ).decode().strip().split(",")
+                        gpu_usage = gpu_out[0].strip()
+                        gpu_mem = gpu_out[1].strip()
+                    except:
+                        pass
+
+                    f.write(f"{datetime.datetime.now().isoformat()},{self.main_pid},{cpu},{mem:.2f},{gpu_usage},{gpu_mem}\n")
+                    f.flush()
+                except Exception as e:
+                    f.write(f"Error: {e}\n")
+                
+                time.sleep(self.interval)
+
+    def stop(self):
+        self.stopped.set()
 
 def cpu_benchmark(size=4000):
     print(f"Running CPU Matrix Multiplication (size {size}x{size})...")
@@ -43,14 +89,14 @@ def gpu_benchmark(size=10000):
     print(f"GPU TFLOPS: {tflops:.2f} (Time per matmul: {duration:.4f}s)")
     return tflops
 
-def rl_benchmark(total_timesteps=20000):
+def rl_benchmark(total_timesteps=10000):
     results = {}
     for device in ["cpu", "cuda"]:
         if device == "cuda" and not torch.cuda.is_available():
             continue
         print(f"Running RL PPO benchmark on {device}...")
         try:
-            envs = make_vec_env("CartPole-v1", n_envs=8)
+            envs = make_vec_env("CartPole-v1", n_envs=2)
             model = PPO("MlpPolicy", envs, verbose=0, device=device)
             start = time.time()
             model.learn(total_timesteps=total_timesteps)
@@ -87,14 +133,64 @@ def llm_benchmark(model_id="facebook/opt-125m"):
         return 0
 
 if __name__ == "__main__":
-    cpu_res = cpu_benchmark()
-    gpu_res = gpu_benchmark()
-    rl_res = rl_benchmark()
-    llm_res = llm_benchmark()
+    import datetime
+    import subprocess
+    import sys
+
+    # Get CPU name
+    try:
+        cpu_info = subprocess.check_output("lscpu | grep 'Model name:'", shell=True).decode().split(":")[1].strip()
+    except:
+        cpu_info = "UnknownCPU"
     
-    print("\n--- FINAL RESULTS ---")
-    print(f"CPU GFLOPS: {cpu_res:.2f}")
-    print(f"GPU TFLOPS: {gpu_res:.2f}")
-    for dev, sps in rl_res.items():
-        print(f"RL SPS ({dev}): {sps:.2f}")
-    print(f"LLM TPS: {llm_res:.2f}")
+    # Get GPU name
+    try:
+        gpu_info = subprocess.check_output("nvidia-smi --query-gpu=name --format=csv,noheader", shell=True).decode().strip()
+    except:
+        gpu_info = "NoGPU"
+
+    # Create filename
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_cpu = cpu_info.replace(" ", "_").replace("(", "").replace(")", "").replace("@", "")
+    safe_gpu = gpu_info.replace(" ", "_")
+    report_filename = f"report/{safe_cpu}_{safe_gpu}_{timestamp}.txt"
+    usage_filename = f"report/usage_{safe_cpu}_{safe_gpu}_{timestamp}.csv"
+
+    os.makedirs("report", exist_ok=True)
+
+    # Start system monitor
+    monitor = SystemMonitor(usage_filename, os.getpid())
+    monitor.start()
+
+    # Output capture
+    class Logger(object):
+        def __init__(self, filename):
+            self.terminal = sys.stdout
+            self.log = open(filename, "a")
+
+        def write(self, message):
+            self.terminal.write(message)
+            self.log.write(message)
+
+        def flush(self):
+            pass
+
+    sys.stdout = Logger(report_filename)
+
+    try:
+        cpu_res = cpu_benchmark()
+        gpu_res = gpu_benchmark()
+        rl_res = rl_benchmark()
+        llm_res = llm_benchmark()
+        
+        print("\n--- FINAL RESULTS ---")
+        print(f"CPU GFLOPS: {cpu_res:.2f}")
+        print(f"GPU TFLOPS: {gpu_res:.2f}")
+        for dev, sps in rl_res.items():
+            print(f"RL SPS ({dev}): {sps:.2f}")
+        print(f"LLM TPS: {llm_res:.2f}")
+        print(f"\nReport saved to: {report_filename}")
+        print(f"Usage log saved to: {usage_filename}")
+    finally:
+        monitor.stop()
+        monitor.join()
