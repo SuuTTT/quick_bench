@@ -1,0 +1,2 @@
+timestamp,pid,cpu_usage_pct,mem_used_gb,gpu_usage_pct,gpu_mem_used_mb
+2026-01-29T08:15:25.298071,8209,0.0,19.09,0,2
